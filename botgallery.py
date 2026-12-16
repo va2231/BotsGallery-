@@ -28,10 +28,10 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 CHECK_INTERVAL = 600  # Проверка каждые 10 минут
 MAX_IMAGES_PER_POST = 6  # До 6 фото в посте/альбоме
-MIN_IMG_BYTES = 15_000  # Отсекаем мелкие иконки/превью
+MIN_IMG_BYTES = 25_000  # Отсекаем мелкие иконки/превью
 MAX_TG_PHOTO_BYTES = 10_485_760  # Лимит 10 МБ на фото в Telegram Bot API
-MIN_WIDTH = 350  # Минимальная ширина нормального кадра
-MIN_HEIGHT = 250  # Минимальная высота нормального кадра
+MIN_WIDTH = 400
+MIN_HEIGHT = 300
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -116,26 +116,23 @@ def fetch_html(url: str, timeout: int = 15, max_attempts: int = 3) -> str | None
     return None
 
 
-def is_gallery_link(full_url: str, base_host: str, index_url: str) -> bool:
-    parsed = urlparse(full_url)
-    if parsed.netloc != base_host:
+def _is_thread_title_candidate(title: str, href: str) -> bool:
+    low_t = title.lower()
+    low_h = href.lower()
+    if len(title) < 8:
         return False
-    path = parsed.path.rstrip("/")
-    index_path = urlparse(index_url).path.rstrip("/")
-    # Отсекаем главную страницу, корень форума и служебные пути
-    if path in ("", "/", index_path):
+    if low_t in ("login to post", "search", "brands", "forum", "home", "next", "prev", "previous"):
         return False
-    bad_segments = (
-        "/login", "/register", "/search", "/rules", "/faq",
-        "/contact", "/member", "/members", "/account", "/privacy", "/terms"
-    )
-    if any(seg in path.lower() for seg in bad_segments):
+    # Отсекаем ники/счётчики/время вроде "Postman 03:34 25"
+    if re.fullmatch(r"[\w.-]+\s+\d{1,2}:\d{2}\s+\d+", title.strip()):
+        return False
+    if any(bad in low_h for bad in ("/login", "/register", "/search", "/brands", "/member", "/user", "/tag")):
         return False
     return True
 
 
 def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
-    """Достаёт свежие ссылки на конкретные галереи/темы, минуя главную и разделы."""
+    """Достаёт свежие темы из ленты форума."""
     html = fetch_html(index_url)
     if not html:
         return []
@@ -145,19 +142,23 @@ def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
     items: list[dict] = []
     seen_local = set()
 
+    # Ищем ссылки с осмысленными названиями тем (например, "Имя for Журнал / Шоу")
     for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
         if not href or href.startswith("#") or href.startswith("javascript:"):
             continue
 
         full_url = urljoin(index_url, href).split("#")[0]
-        if not is_gallery_link(full_url, base_host, index_url):
+        parsed = urlparse(full_url)
+        if parsed.netloc != base_host:
+            continue
+        if full_url.rstrip("/") in (index_url.rstrip("/"), f"https://{base_host}"):
             continue
         if full_url in seen_local:
             continue
 
         title = clean_text(a.get_text(" ", strip=True))
-        if len(title) < 5 or title.isdigit() or title.lower() in ("next", "prev", "previous", "home", "forum"):
+        if not _is_thread_title_candidate(title, parsed.path):
             continue
 
         seen_local.add(full_url)
@@ -168,39 +169,61 @@ def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
     return items
 
 
-def extract_short_description(soup: BeautifulSoup, fallback_title: str) -> str:
-    """Достаёт короткий контекст со страницы галереи (кто, где, что за съёмка)."""
-    texts: list[str] = []
+def _pick_image_urls(container, page_url: str, max_candidates: int = 18) -> list[str]:
+    urls: list[str] = []
+    seen = set()
 
-    container = soup.find("article") or soup.find("main") or soup
-    for p in container.find_all("p"):
-        txt = clean_text(p.get_text(" ", strip=True))
-        if len(txt) >= 15 and txt.lower() != fallback_title.lower():
-            texts.append(txt)
-            if len(" ".join(texts)) >= 220:
+    def add_candidate(raw: str | None):
+        if not raw:
+            return
+        full = urljoin(page_url, raw.strip())
+        low = full.lower()
+        if not full.startswith(("http://", "https://")):
+            return
+        if any(
+            bad in low
+            for bad in (
+                "logo", "icon", "avatar", "sprite", "1x1", "banner",
+                "header", "promo", "ad_", "/ads/", ".svg", ".gif", "emoji",
+                "/thumb", "/thumbs", "/small", "/preview", "_thumb", "_sm.", "_s."
+            )
+        ):
+            return
+        if full not in seen:
+            seen.add(full)
+            urls.append(full)
+
+    # Сначала смотрим ссылки из <a> на полные картинки внутри темы
+    for a in container.find_all("a", href=True):
+        href = (a.get("href") or "").strip()
+        if re.search(r"\.(jpe?g|png|webp)(\?.*)?$", href, re.I):
+            add_candidate(href)
+            if len(urls) >= max_candidates:
+                return urls
+
+    # Затем сами <img> (data-атрибуты, srcset, src)
+    for img in container.find_all("img"):
+        srcset = (img.get("srcset") or "").strip()
+        if srcset:
+            parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
+            if parts:
+                add_candidate(parts[-1])
+        for attr in ("data-full", "data-large", "data-original", "data-src", "data-lazy-src", "src"):
+            val = (img.get(attr) or "").strip()
+            if val:
+                add_candidate(val)
                 break
+        if len(urls) >= max_candidates:
+            break
 
-    if not texts:
-        for meta_attr in ({"property": "og:description"}, {"name": "description"}):
-            tag = soup.find("meta", attrs=meta_attr)
-            if tag and tag.get("content"):
-                txt = clean_text(tag["content"])
-                if len(txt) >= 20:
-                    texts.append(txt)
-                    break
-
-    combined = " ".join(texts).strip()
-    if len(combined) > 320:
-        trimmed = combined[:320].rsplit(" ", 1)[0].strip()
-        return (trimmed or combined[:320]) + "…"
-    return combined
+    return urls
 
 
-def parse_gallery_page(page_url: str, fallback_title: str, max_images: int = MAX_IMAGES_PER_POST) -> tuple[str, str, list[str]]:
-    """Возвращает (заголовок, контекст со страницы, кандидаты картинок)."""
+def parse_gallery_page(page_url: str, fallback_title: str) -> tuple[str, list[str]]:
+    """Возвращает (заголовок темы, список URL картинок из самой темы)."""
     html = fetch_html(page_url)
     if not html:
-        return fallback_title, "", []
+        return fallback_title, []
 
     soup = BeautifulSoup(html, "html.parser")
 
@@ -209,72 +232,30 @@ def parse_gallery_page(page_url: str, fallback_title: str, max_images: int = MAX
     if len(title) < 3:
         title = fallback_title
 
-    summary = extract_short_description(soup, title)
+    # Ищем именно внутри контента темы, а не по всей странице с шапкой и баннерами
+    content_root = (
+        soup.find("article")
+        or soup.select_one(".post-content, .thread-content, .message-body, .bbWrapper, main")
+        or soup
+    )
+    images = _pick_image_urls(content_root, page_url)
+    if not images and content_root is not soup:
+        images = _pick_image_urls(soup, page_url)
 
-    urls: list[str] = []
-    seen_imgs = set()
-
-    def add_url(raw_url: str | None):
-        if not raw_url:
-            return
-        full = urljoin(page_url, raw_url.strip())
-        low = full.lower()
-        if not full.startswith(("http://", "https://")):
-            return
-        if any(
-            skip in low
-            for skip in (
-                "logo", "icon", "avatar", "sprite", "1x1", "banner",
-                "header", "promo", "ad_", "/ads/", ".svg", ".gif", "emoji"
-            )
-        ):
-            return
-        if full not in seen_imgs:
-            seen_imgs.add(full)
-            urls.append(full)
-
-    # Берём картинки со страницы напрямую (без слепого подхвата og:image-баннеров)
-    search_roots = [el for el in (soup.find("article"), soup.find("main")) if el is not None] or [soup]
-    for root in search_roots:
-        for img in root.find_all("img"):
-            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
-                val = img.get(attr)
-                if val:
-                    add_url(val)
-                    break
-            if len(urls) >= max_images * 2:
-                break
-
-    if not urls:
-        for img in soup.find_all("img"):
-            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
-                val = img.get(attr)
-                if val:
-                    add_url(val)
-                    break
-            if len(urls) >= max_images * 2:
-                break
-
-    return title, summary, urls
+    return title, images
 
 
-def translate_short_ru(title: str, summary: str) -> tuple[str, str]:
-    """Формирует короткую информативную подпись на русском без воды."""
+def translate_title_ru(title: str) -> str:
+    """Переводит заголовок темы на естественный русский язык."""
     clean_t = clean_text(title)
-    clean_s = clean_text(summary)
-
-    if not gemini_client:
-        return clean_t, clean_s
+    if not gemini_client or not clean_t:
+        return clean_t
 
     prompt = (
-        "Напиши короткую, конкретную подпись на русском языке к фотоподборке.\n"
-        "Укажи: кто на фото, что за съёмка / журнал / событие и где/когда (если есть в данных).\n"
-        "Не пиши общих фраз про 'большую галерею' и не используй эмодзи.\n"
-        "Формат строго такой:\n"
-        "Строка 1: заголовок (имя/тема).\n"
-        "Строка 2: короткое описание в 1-2 предложения (если деталей нет — оставь пустой).\n\n"
-        f"Заголовок: {clean_t}\n"
-        f"Контекст со страницы: {clean_s or 'нет'}"
+        "Переведи на естественный русский язык заголовок фототемы с сайта о знаменитостях и журналах.\n"
+        "Коротко и по делу (имя/имена, шоу, журнал или съёмка). Без эмодзи и лишних слов.\n"
+        "Верни только переведённый заголовок одной строкой.\n\n"
+        f"Заголовок: {clean_t}"
     )
 
     try:
@@ -282,27 +263,16 @@ def translate_short_ru(title: str, summary: str) -> tuple[str, str]:
             model=GEMINI_MODEL,
             contents=prompt,
         )
-        raw_out = (resp.text or "").strip()
-        lines = [clean_text(line) for line in raw_out.splitlines() if clean_text(line)]
-        if not lines:
-            return clean_t, clean_s
-        ru_title = lines[0]
-        ru_summary = " ".join(lines[1:]) if len(lines) > 1 else ""
-        if len(ru_summary) > 260:
-            trimmed = ru_summary[:260].rsplit(" ", 1)[0].strip()
-            ru_summary = (trimmed or ru_summary[:260]) + "…"
-        return ru_title, ru_summary
+        ru_t = clean_text((resp.text or "").splitlines()[0]) if (resp.text or "").strip() else ""
+        return ru_t or clean_t
     except Exception as e:
         print(f"[TRANSLATE] Ошибка перевода через {GEMINI_MODEL}, оставляю оригинал: {e}", flush=True)
-        return clean_t, clean_s
+        return clean_t
 
 
-def build_caption(title: str, summary: str) -> str:
-    safe_title = clean_text(title) or "Подборка фото"
-    parts = [f"<b>{safe_title}</b>"]
-    if summary:
-        parts.append(summary)
-    return "\n\n".join(parts)[:1024]
+def build_caption(title: str) -> str:
+    safe_title = clean_text(title) or "Фототема"
+    return f"<b>{safe_title}</b>"[:1024]
 
 
 def _is_banner_or_lowres(data: bytes) -> bool:
@@ -314,8 +284,7 @@ def _is_banner_or_lowres(data: bytes) -> bool:
             if w < MIN_WIDTH or h < MIN_HEIGHT:
                 return True
             ratio = w / max(h, 1)
-            # Отсекаем вытянутые горизонтальные полосы-баннеры и слишком узкие вставки
-            if ratio > 2.6 or ratio < 0.35:
+            if ratio > 2.4 or ratio < 0.35:
                 return True
             return False
     except Exception:
@@ -360,7 +329,7 @@ def fetch_image_bytes(
             if "image/" not in content_type and content_type:
                 return None
             if _is_banner_or_lowres(data):
-                print(f"[IMG] Пропуск баннера/мелкого кадра: {img_url}", flush=True)
+                print(f"[IMG] Пропуск баннера/мелкого фото: {img_url}", flush=True)
                 return None
 
             if "png" in content_type:
@@ -452,19 +421,19 @@ def send_text_fallback(text: str):
         print(f"[TG] Ошибка отправки текста ({status}): {body}", flush=True)
 
 
-def send_gallery_post(title: str, summary: str, image_urls: list[str]):
-    caption = build_caption(title, summary)
+def send_gallery_post(title: str, page_url: str, image_urls: list[str]):
+    caption = build_caption(title)
 
     downloaded: list[tuple[bytes, str, str]] = []
     for url in image_urls:
-        item = fetch_image_bytes(url)
+        item = fetch_image_bytes(url, page_url=page_url)
         if item:
             downloaded.append(item)
             if len(downloaded) >= MAX_IMAGES_PER_POST:
                 break
 
     if not downloaded:
-        print(f"[TG] Подходящих фото нет, шлю только текст в личку: {title}", flush=True)
+        print(f"[TG] Подходящих фото нет, шлю только заголовок в личку: {title}", flush=True)
         send_text_fallback(caption)
         return
 
@@ -535,13 +504,13 @@ def run():
                 fallback_title = item["title"]
                 print(f"[NEW] {fallback_title[:70]} -> {link}", flush=True)
 
-                raw_title, raw_summary, images = parse_gallery_page(link, fallback_title)
-                ru_title, ru_summary = translate_short_ru(raw_title, raw_summary)
+                raw_title, images = parse_gallery_page(link, fallback_title)
+                ru_title = translate_title_ru(raw_title)
                 print(
-                    f"[GALLERY] Заголовок RU: {ru_title[:60]} | Описание RU: {bool(ru_summary)} | Кандидатов фото: {len(images)}",
+                    f"[GALLERY] Заголовок RU: {ru_title[:70]} | Кандидатов фото: {len(images)}",
                     flush=True,
                 )
-                send_gallery_post(ru_title, ru_summary, images)
+                send_gallery_post(ru_title, link, images)
                 print(f"[DONE] Готово: {ru_title}", flush=True)
                 time.sleep(5)
 
