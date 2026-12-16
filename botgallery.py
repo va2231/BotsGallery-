@@ -27,11 +27,11 @@ TARGET_PAGE_URL = "https://theplace-2.com/forum"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 CHECK_INTERVAL = 600  # Проверка каждые 10 минут
-MAX_IMAGES_PER_POST = 6  # До 6 фото в посте/альбоме
-MIN_IMG_BYTES = 25_000  # Отсекаем мелкие иконки/превью
+MAX_IMAGES_PER_POST = 6  # До 6 фото в одном посте/альбоме
+MIN_IMG_BYTES = 35_000  # Отсекаем мелкие превьюшки
 MAX_TG_PHOTO_BYTES = 10_485_760  # Лимит 10 МБ на фото в Telegram Bot API
-MIN_WIDTH = 400
-MIN_HEIGHT = 300
+MIN_WIDTH = 700  # Нужны нормальные кадры (например 1280x854), а не мелкие превью
+MIN_HEIGHT = 400
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -116,23 +116,30 @@ def fetch_html(url: str, timeout: int = 15, max_attempts: int = 3) -> str | None
     return None
 
 
-def _is_thread_title_candidate(title: str, href: str) -> bool:
-    low_t = title.lower()
-    low_h = href.lower()
-    if len(title) < 8:
+def is_post_link(full_url: str, base_host: str) -> bool:
+    parsed = urlparse(full_url)
+    if parsed.netloc != base_host:
         return False
-    if low_t in ("login to post", "search", "brands", "forum", "home", "next", "prev", "previous"):
+    path = parsed.path.rstrip("/").lower()
+    # Берём именно страницы постов вида /forum/post/<id> (без /photo/<id>)
+    if "/forum/post/" in path and "/photo/" not in path:
+        return True
+    return False
+
+
+def _is_post_title_candidate(title: str) -> bool:
+    low_t = title.lower().strip()
+    if len(low_t) < 6:
         return False
-    # Отсекаем ники/счётчики/время вроде "Postman 03:34 25"
+    if low_t in ("login to post", "search", "brands", "forum", "home", "next", "prev", "previous", "return to post"):
+        return False
     if re.fullmatch(r"[\w.-]+\s+\d{1,2}:\d{2}\s+\d+", title.strip()):
-        return False
-    if any(bad in low_h for bad in ("/login", "/register", "/search", "/brands", "/member", "/user", "/tag")):
         return False
     return True
 
 
 def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
-    """Достаёт свежие темы из ленты форума."""
+    """Достаёт свежие ссылки на посты (/forum/post/<id>) со страницы форума."""
     html = fetch_html(index_url)
     if not html:
         return []
@@ -142,23 +149,19 @@ def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
     items: list[dict] = []
     seen_local = set()
 
-    # Ищем ссылки с осмысленными названиями тем (например, "Имя for Журнал / Шоу")
     for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
         if not href or href.startswith("#") or href.startswith("javascript:"):
             continue
 
         full_url = urljoin(index_url, href).split("#")[0]
-        parsed = urlparse(full_url)
-        if parsed.netloc != base_host:
-            continue
-        if full_url.rstrip("/") in (index_url.rstrip("/"), f"https://{base_host}"):
+        if not is_post_link(full_url, base_host):
             continue
         if full_url in seen_local:
             continue
 
         title = clean_text(a.get_text(" ", strip=True))
-        if not _is_thread_title_candidate(title, parsed.path):
+        if not _is_post_title_candidate(title):
             continue
 
         seen_local.add(full_url)
@@ -169,58 +172,58 @@ def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
     return items
 
 
-def _pick_image_urls(container, page_url: str, max_candidates: int = 18) -> list[str]:
-    urls: list[str] = []
-    seen = set()
+def _is_bad_img_url(low_url: str) -> bool:
+    return any(
+        bad in low_url
+        for bad in (
+            "logo", "icon", "avatar", "sprite", "1x1", "banner",
+            "header", "promo", "ad_", "/ads/", ".svg", ".gif", "emoji",
+            "/thumb", "/thumbs", "/small", "/preview", "_thumb", "_sm.", "_s."
+        )
+    )
 
-    def add_candidate(raw: str | None):
-        if not raw:
-            return
-        full = urljoin(page_url, raw.strip())
-        low = full.lower()
-        if not full.startswith(("http://", "https://")):
-            return
-        if any(
-            bad in low
-            for bad in (
-                "logo", "icon", "avatar", "sprite", "1x1", "banner",
-                "header", "promo", "ad_", "/ads/", ".svg", ".gif", "emoji",
-                "/thumb", "/thumbs", "/small", "/preview", "_thumb", "_sm.", "_s."
-            )
-        ):
-            return
-        if full not in seen:
-            seen.add(full)
-            urls.append(full)
 
-    # Сначала смотрим ссылки из <a> на полные картинки внутри темы
-    for a in container.find_all("a", href=True):
-        href = (a.get("href") or "").strip()
-        if re.search(r"\.(jpe?g|png|webp)(\?.*)?$", href, re.I):
-            add_candidate(href)
-            if len(urls) >= max_candidates:
-                return urls
+def _extract_full_image_from_photo_page(photo_page_url: str) -> str | None:
+    """Заходит на страницу вида /forum/post/<id>/photo/<photo_id> и достаёт URL полноразмерного фото."""
+    html = fetch_html(photo_page_url)
+    if not html:
+        return None
 
-    # Затем сами <img> (data-атрибуты, srcset, src)
-    for img in container.find_all("img"):
+    soup = BeautifulSoup(html, "html.parser")
+    candidates: list[str] = []
+
+    og = soup.find("meta", property="og:image")
+    if og and og.get("content"):
+        candidates.append(og["content"].strip())
+
+    for img in soup.find_all("img"):
         srcset = (img.get("srcset") or "").strip()
         if srcset:
             parts = [p.strip().split(" ")[0] for p in srcset.split(",") if p.strip()]
             if parts:
-                add_candidate(parts[-1])
-        for attr in ("data-full", "data-large", "data-original", "data-src", "data-lazy-src", "src"):
+                candidates.append(parts[-1])
+        for attr in ("data-full", "data-large", "data-original", "data-src", "src"):
             val = (img.get(attr) or "").strip()
             if val:
-                add_candidate(val)
-                break
-        if len(urls) >= max_candidates:
-            break
+                candidates.append(val)
 
-    return urls
+    for raw in candidates:
+        full = urljoin(photo_page_url, raw)
+        low = full.lower()
+        if not full.startswith(("http://", "https://")):
+            continue
+        if _is_bad_img_url(low):
+            continue
+        return full
+
+    return None
 
 
-def parse_gallery_page(page_url: str, fallback_title: str) -> tuple[str, list[str]]:
-    """Возвращает (заголовок темы, список URL картинок из самой темы)."""
+def parse_gallery_page(page_url: str, fallback_title: str, max_images: int = MAX_IMAGES_PER_POST) -> tuple[str, list[str]]:
+    """
+    Возвращает (заголовок поста, список прямых URL полноразмерных фото).
+    Сначала собирает ссылки на страницы /photo/<id> внутри поста и достаёт фото оттуда.
+    """
     html = fetch_html(page_url)
     if not html:
         return fallback_title, []
@@ -232,27 +235,61 @@ def parse_gallery_page(page_url: str, fallback_title: str) -> tuple[str, list[st
     if len(title) < 3:
         title = fallback_title
 
-    # Ищем именно внутри контента темы, а не по всей странице с шапкой и баннерами
-    content_root = (
-        soup.find("article")
-        or soup.select_one(".post-content, .thread-content, .message-body, .bbWrapper, main")
-        or soup
-    )
-    images = _pick_image_urls(content_root, page_url)
-    if not images and content_root is not soup:
-        images = _pick_image_urls(soup, page_url)
+    photo_page_urls: list[str] = []
+    seen_photo_pages = set()
+    post_path_prefix = urlparse(page_url).path.rstrip("/").lower() + "/photo/"
 
-    return title, images
+    for a in soup.find_all("a", href=True):
+        href = (a.get("href") or "").strip()
+        if not href:
+            continue
+        full_a = urljoin(page_url, href).split("#")[0]
+        p = urlparse(full_a)
+        if p.netloc != urlparse(page_url).netloc:
+            continue
+        if post_path_prefix in p.path.lower() and full_a not in seen_photo_pages:
+            seen_photo_pages.add(full_a)
+            photo_page_urls.append(full_a)
+            if len(photo_page_urls) >= max_images * 2:
+                break
+
+    image_urls: list[str] = []
+    seen_imgs = set()
+
+    for p_url in photo_page_urls:
+        img_u = _extract_full_image_from_photo_page(p_url)
+        if img_u and img_u not in seen_imgs:
+            seen_imgs.add(img_u)
+            image_urls.append(img_u)
+        if len(image_urls) >= max_images + 2:
+            break
+
+    # Запасной вариант, если ссылок /photo/ не нашлось
+    if not image_urls:
+        for img in soup.find_all("img"):
+            for attr in ("data-full", "data-large", "data-original", "data-src", "src"):
+                val = (img.get(attr) or "").strip()
+                if val:
+                    full_img = urljoin(page_url, val)
+                    if full_img.startswith(("http://", "https://")) and not _is_bad_img_url(full_img.lower()):
+                        if full_img not in seen_imgs:
+                            seen_imgs.add(full_img)
+                            image_urls.append(full_img)
+                    break
+            if len(image_urls) >= max_images + 2:
+                break
+
+    return title, image_urls
 
 
 def translate_title_ru(title: str) -> str:
-    """Переводит заголовок темы на естественный русский язык."""
+    """Переводит заголовок поста на естественный русский язык."""
     clean_t = clean_text(title)
     if not gemini_client or not clean_t:
         return clean_t
 
     prompt = (
-        "Переведи на естественный русский язык заголовок фототемы с сайта о знаменитостях и журналах.\n"
+        "Переведи на естественный русский язык заголовок поста с сайта о знаменитостях и журналах.\n"
         "Коротко и по делу (имя/имена, шоу, журнал или съёмка). Без эмодзи и лишних слов.\n"
         "Верни только переведённый заголовок одной строкой.\n\n"
         f"Заголовок: {clean_t}"
@@ -271,7 +308,7 @@ def translate_title_ru(title: str) -> str:
 
 
 def build_caption(title: str) -> str:
-    safe_title = clean_text(title) or "Фототема"
+    safe_title = clean_text(title) or "Фотоподборка"
     return f"<b>{safe_title}</b>"[:1024]
 
 
@@ -329,7 +366,7 @@ def fetch_image_bytes(
             if "image/" not in content_type and content_type:
                 return None
             if _is_banner_or_lowres(data):
-                print(f"[IMG] Пропуск баннера/мелкого фото: {img_url}", flush=True)
+                print(f"[IMG] Пропуск мелкого/нестандартного кадра: {img_url}", flush=True)
                 return None
 
             if "png" in content_type:
@@ -414,7 +451,7 @@ def send_text_fallback(text: str):
         timeout=20,
     )
     if r is not None and r.ok:
-        print("[TG] Отправлен текст в личку", flush=True)
+        print("[TG] Отправлен заголовок в личку", flush=True)
     else:
         status = r.status_code if r is not None else "NO_CONN"
         body = r.text if r is not None else ""
