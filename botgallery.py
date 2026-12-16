@@ -26,11 +26,12 @@ PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 TARGET_PAGE_URL = "https://theplace-2.com/forum"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 
-CHECK_INTERVAL = 600  # Проверка каждые 10 минут
+CHECK_INTERVAL = 1800  # Проверка каждые 30 минут
+RECENT_POSTS_WINDOW = 3  # Смотрим последние 3 поста в ленте
 MAX_IMAGES_PER_POST = 6  # До 6 фото в одном посте/альбоме
 MIN_IMG_BYTES = 35_000  # Отсекаем мелкие превьюшки
 MAX_TG_PHOTO_BYTES = 10_485_760  # Лимит 10 МБ на фото в Telegram Bot API
-MIN_WIDTH = 700  # Нужны нормальные кадры (например 1280x854), а не мелкие превью
+MIN_WIDTH = 700  # Нужны нормальные кадры, а не мелкие превью
 MIN_HEIGHT = 400
 
 BROWSER_HEADERS = {
@@ -121,7 +122,6 @@ def is_post_link(full_url: str, base_host: str) -> bool:
     if parsed.netloc != base_host:
         return False
     path = parsed.path.rstrip("/").lower()
-    # Берём именно страницы постов вида /forum/post/<id> (без /photo/<id>)
     if "/forum/post/" in path and "/photo/" not in path:
         return True
     return False
@@ -138,8 +138,8 @@ def _is_post_title_candidate(title: str) -> bool:
     return True
 
 
-def extract_latest_items(index_url: str, limit: int = 8) -> list[dict]:
-    """Достаёт свежие ссылки на посты (/forum/post/<id>) со страницы форума."""
+def extract_latest_items(index_url: str, limit: int = RECENT_POSTS_WINDOW) -> list[dict]:
+    """Достаёт последние `limit` ссылок на посты (/forum/post/<id>) со страницы форума."""
     html = fetch_html(index_url)
     if not html:
         return []
@@ -522,8 +522,8 @@ def run():
 
     while True:
         try:
-            items = extract_latest_items(TARGET_PAGE_URL, limit=8)
-            print(f"[SCAN] Найдено ссылок-кандидатов: {len(items)}", flush=True)
+            items = extract_latest_items(TARGET_PAGE_URL, limit=RECENT_POSTS_WINDOW)
+            print(f"[SCAN] Найдено свежих постов (окно {RECENT_POSTS_WINDOW}): {len(items)}", flush=True)
 
             if first_run and items:
                 for item in items[1:]:
@@ -532,10 +532,11 @@ def run():
             else:
                 batch = items
 
-            for item in reversed(batch):
+            unseen_batch = [it for it in batch if it.get("link") and it["link"] not in seen_links]
+            print(f"[SCAN] Новых среди них: {len(unseen_batch)}", flush=True)
+
+            for item in reversed(unseen_batch):
                 link = item["link"]
-                if not link or link in seen_links:
-                    continue
                 seen_links.add(link)
 
                 fallback_title = item["title"]
