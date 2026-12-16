@@ -10,16 +10,19 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from google import genai
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-TARGET_CHAT_ID = os.environ["ADMIN_ID"]
+TARGET_CHAT_ID = os.environ["ADMIN_ID"]  # Твой личный Telegram ID — бот шлёт прямо тебе в личку
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
-# Страница свежих обновлений для теста (можно поменять на конкретный раздел/страницу)
 TARGET_PAGE_URL = "https://theplace-2.com/forum"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 CHECK_INTERVAL = 600  # Проверка каждые 10 минут
-MAX_IMAGES_PER_POST = 10  # Лимит альбома в Telegram
+MAX_IMAGES_PER_POST = 6  # До 6 фото в одном посте/альбоме
 MAX_TG_PHOTO_BYTES = 10_485_760  # Лимит 10 МБ на фото в Telegram Bot API
+MAX_SUMMARY_CHARS = 350
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -39,6 +42,7 @@ NETWORK_RETRY_EXCEPTIONS = (
 )
 
 seen_links = set()
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -60,6 +64,12 @@ def start_health_server():
 
 def _sleep_backoff(delays: tuple[int, ...], attempt_idx: int) -> int:
     return delays[min(attempt_idx, len(delays) - 1)]
+
+
+def clean_text(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = re.sub(r"[<>]", "", text)
+    return " ".join(text.split()).strip()
 
 
 def fetch_html(url: str, timeout: int = 15, max_attempts: int = 3) -> str | None:
@@ -111,8 +121,7 @@ def extract_latest_items(index_url: str, limit: int = 5) -> list[dict]:
         if full_url in seen_local:
             continue
 
-        title = " ".join(a.get_text(" ", strip=True).split())
-        # Отсекаем короткие служебные ссылки вроде "Next", "Page 2", цифр пагинации
+        title = clean_text(a.get_text(" ", strip=True))
         if len(title) < 4 or title.isdigit() or title.lower() in ("next", "prev", "previous", "home"):
             continue
 
@@ -124,13 +133,50 @@ def extract_latest_items(index_url: str, limit: int = 5) -> list[dict]:
     return items
 
 
-def extract_gallery_images(page_url: str, max_images: int = MAX_IMAGES_PER_POST) -> list[str]:
-    """Собирает уникальные URL изображений со страницы галереи."""
+def extract_short_description(soup: BeautifulSoup, fallback_title: str) -> str:
+    """Достаёт короткое описание/контекст со страницы галереи."""
+    candidates: list[str] = []
+
+    for meta_attr in ({"name": "description"}, {"property": "og:description"}):
+        tag = soup.find("meta", attrs=meta_attr)
+        if tag and tag.get("content"):
+            txt = clean_text(tag["content"])
+            if len(txt) >= 20:
+                candidates.append(txt)
+
+    container = soup.find("article") or soup
+    for p in container.find_all("p"):
+        txt = clean_text(p.get_text(" ", strip=True))
+        if len(txt) >= 25 and txt.lower() != fallback_title.lower():
+            candidates.append(txt)
+            break
+
+    for cand in candidates:
+        if cand.lower() == fallback_title.lower():
+            continue
+        if len(cand) > MAX_SUMMARY_CHARS:
+            trimmed = cand[:MAX_SUMMARY_CHARS].rsplit(" ", 1)[0].strip()
+            return (trimmed or cand[:MAX_SUMMARY_CHARS]) + "…"
+        return cand
+
+    return ""
+
+
+def parse_gallery_page(page_url: str, fallback_title: str, max_images: int = MAX_IMAGES_PER_POST) -> tuple[str, str, list[str]]:
+    """Возвращает (заголовок, короткое описание, до 6 URL картинок)."""
     html = fetch_html(page_url)
     if not html:
-        return []
+        return fallback_title, "", []
 
     soup = BeautifulSoup(html, "html.parser")
+
+    h1 = soup.find("h1")
+    title = clean_text(h1.get_text(" ", strip=True)) if h1 else fallback_title
+    if len(title) < 3:
+        title = fallback_title
+
+    summary = extract_short_description(soup, title)
+
     urls: list[str] = []
     seen_imgs = set()
 
@@ -160,7 +206,54 @@ def extract_gallery_images(page_url: str, max_images: int = MAX_IMAGES_PER_POST)
         if len(urls) >= max_images:
             break
 
-    return urls[:max_images]
+    return title, summary, urls[:max_images]
+
+
+def translate_short_ru(title: str, summary: str) -> tuple[str, str]:
+    """Переводит заголовок и краткое описание на русский через Gemini 3.5 Flash-Lite."""
+    clean_t = clean_text(title)
+    clean_s = clean_text(summary)
+
+    if not gemini_client:
+        return clean_t, clean_s
+
+    prompt = (
+        "Переведи на естественный русский язык максимально коротко и по делу для подписи к фотогалерее "
+        "(кто изображён, где/какое событие или съёмка, без воды и эмодзи).\n"
+        "Верни строго:\n"
+        "1-я строка: короткий заголовок.\n"
+        "2-я строка: короткое описание (1-2 предложения или пусто, если описания нет).\n\n"
+        f"Заголовок: {clean_t}\n"
+        f"Описание: {clean_s or 'нет'}"
+    )
+
+    try:
+        resp = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+        raw_out = (resp.text or "").strip()
+        lines = [clean_text(line) for line in raw_out.splitlines() if clean_text(line)]
+        if not lines:
+            return clean_t, clean_s
+        ru_title = lines[0]
+        ru_summary = " ".join(lines[1:]) if len(lines) > 1 else ""
+        if len(ru_summary) > 260:
+            trimmed = ru_summary[:260].rsplit(" ", 1)[0].strip()
+            ru_summary = (trimmed or ru_summary[:260]) + "…"
+        return ru_title, ru_summary
+    except Exception as e:
+        print(f"[TRANSLATE] Ошибка перевода через {GEMINI_MODEL}, оставляю оригинал: {e}", flush=True)
+        return clean_t, clean_s
+
+
+def build_caption(title: str, summary: str, page_url: str) -> str:
+    safe_title = clean_text(title) or "Галерея"
+    parts = [f"<b>{safe_title}</b>"]
+    if summary:
+        parts.append(summary)
+    parts.append(page_url)
+    return "\n\n".join(parts)[:1024]
 
 
 def fetch_image_bytes(
@@ -279,25 +372,24 @@ def send_text_fallback(text: str):
         timeout=20,
     )
     if r is not None and r.ok:
-        print("[TG] Отправлен текстовый фолбэк", flush=True)
+        print("[TG] Отправлен текстовый фолбэк в личку", flush=True)
     else:
         status = r.status_code if r is not None else "NO_CONN"
         body = r.text if r is not None else ""
         print(f"[TG] Ошибка текстового фолбэка ({status}): {body}", flush=True)
 
 
-def send_gallery_post(title: str, page_url: str, image_urls: list[str]):
-    safe_title = re.sub(r"[<>]", "", title or "Галерея")
-    caption = f"<b>{safe_title}</b>\n\n{page_url}"[:1024]
+def send_gallery_post(title: str, summary: str, page_url: str, image_urls: list[str]):
+    caption = build_caption(title, summary, page_url)
 
     downloaded: list[tuple[bytes, str, str]] = []
-    for url in image_urls:
+    for url in image_urls[:MAX_IMAGES_PER_POST]:
         item = fetch_image_bytes(url, page_url=page_url)
         if item:
             downloaded.append(item)
 
     if not downloaded:
-        print(f"[TG] Подходящих фото нет, шлю текстом со ссылкой: {safe_title}", flush=True)
+        print(f"[TG] Подходящих фото нет, шлю текстом со ссылкой в личку: {title}", flush=True)
         send_text_fallback(caption)
         return
 
@@ -309,7 +401,7 @@ def send_gallery_post(title: str, page_url: str, image_urls: list[str]):
             files={"photo": (filename, io.BytesIO(img_bytes), mime_type)},
         )
         if r is not None and r.ok:
-            print("[TG] Отправлено 1 фото", flush=True)
+            print("[TG] Отправлено 1 фото в личку", flush=True)
         else:
             status = r.status_code if r is not None else "NO_CONN"
             body = r.text if r is not None else ""
@@ -335,7 +427,7 @@ def send_gallery_post(title: str, page_url: str, image_urls: list[str]):
         timeout=45,
     )
     if r is not None and r.ok:
-        print(f"[TG] Отправлен альбом из {len(media)} фото", flush=True)
+        print(f"[TG] Отправлен альбом из {len(media)} фото в личку", flush=True)
     else:
         status = r.status_code if r is not None else "NO_CONN"
         body = r.text if r is not None else ""
@@ -344,7 +436,7 @@ def send_gallery_post(title: str, page_url: str, image_urls: list[str]):
 
 
 def run():
-    print(f"[START] Тестовый бот для {TARGET_PAGE_URL} запущен...", flush=True)
+    print(f"[START] Бот для {TARGET_PAGE_URL} запущен (личка: {TARGET_CHAT_ID})...", flush=True)
     first_run = True
 
     while True:
@@ -365,13 +457,17 @@ def run():
                     continue
                 seen_links.add(link)
 
-                title = item["title"]
-                print(f"[NEW] {title[:70]} -> {link}", flush=True)
+                fallback_title = item["title"]
+                print(f"[NEW] {fallback_title[:70]} -> {link}", flush=True)
 
-                images = extract_gallery_images(link)
-                print(f"[GALLERY] Найдено фото-кандидатов: {len(images)}", flush=True)
-                send_gallery_post(title, link, images)
-                print(f"[DONE] Готово: {title}", flush=True)
+                raw_title, raw_summary, images = parse_gallery_page(link, fallback_title)
+                ru_title, ru_summary = translate_short_ru(raw_title, raw_summary)
+                print(
+                    f"[GALLERY] Заголовок RU: {ru_title[:60]} | Описание RU: {bool(ru_summary)} | Фото: {len(images)}",
+                    flush=True,
+                )
+                send_gallery_post(ru_title, ru_summary, link, images)
+                print(f"[DONE] Готово: {ru_title}", flush=True)
                 time.sleep(5)
 
             first_run = False
