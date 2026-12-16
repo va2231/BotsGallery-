@@ -10,11 +10,13 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi_requests
 from google import genai
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TARGET_CHAT_ID = os.environ["ADMIN_ID"]  # Твой личный Telegram ID — бот шлёт прямо тебе в личку
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 
 TARGET_PAGE_URL = "https://theplace-2.com/forum"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -30,7 +32,9 @@ BROWSER_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
 }
 
 NETWORK_RETRY_EXCEPTIONS = (
@@ -72,15 +76,29 @@ def clean_text(raw: str) -> str:
     return " ".join(text.split()).strip()
 
 
+def _cffi_proxies() -> dict | None:
+    if not PROXY_URL:
+        return None
+    return {"http": PROXY_URL, "https": PROXY_URL}
+
+
 def fetch_html(url: str, timeout: int = 15, max_attempts: int = 3) -> str | None:
     delays = (2, 4, 7)
+    proxies = _cffi_proxies()
+
     for attempt in range(1, max_attempts + 1):
         try:
-            with requests.Session() as session:
-                resp = session.get(url, headers=BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
-                resp.raise_for_status()
-                return resp.text
-        except NETWORK_RETRY_EXCEPTIONS as e:
+            resp = cffi_requests.get(
+                url,
+                impersonate="chrome",
+                headers=BROWSER_HEADERS,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            resp.raise_for_status()
+            return resp.text
+        except Exception as e:
             if attempt < max_attempts:
                 wait_sec = _sleep_backoff(delays, attempt - 1)
                 print(f"[HTTP] Сбой при загрузке {url} ({attempt}/{max_attempts}), жду {wait_sec} сек: {e}", flush=True)
@@ -88,9 +106,6 @@ def fetch_html(url: str, timeout: int = 15, max_attempts: int = 3) -> str | None
             else:
                 print(f"[HTTP] Не удалось загрузить {url}: {e}", flush=True)
                 return None
-        except Exception as e:
-            print(f"[HTTP] Ошибка при загрузке {url}: {e}", flush=True)
-            return None
     return None
 
 
@@ -270,30 +285,37 @@ def fetch_image_bytes(
         headers["Referer"] = page_url
 
     delays = (2, 4, 7)
+    proxies = _cffi_proxies()
 
     for attempt in range(1, max_attempts + 1):
         try:
-            with requests.Session() as session:
-                resp = session.get(img_url, headers=headers, timeout=timeout, allow_redirects=True)
-                resp.raise_for_status()
-                content_type = resp.headers.get("Content-Type", "").lower().split(";")[0].strip()
-                data = resp.content
+            resp = cffi_requests.get(
+                img_url,
+                impersonate="chrome",
+                headers=headers,
+                proxies=proxies,
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            resp.raise_for_status()
+            content_type = resp.headers.get("Content-Type", "").lower().split(";")[0].strip()
+            data = resp.content
 
-                if not data or len(data) <= 2048:
-                    return None
-                if len(data) > MAX_TG_PHOTO_BYTES:
-                    print(f"[IMG] Пропуск фото > 10 МБ ({len(data)} байт): {img_url}", flush=True)
-                    return None
-                if "image/" not in content_type and content_type:
-                    return None
+            if not data or len(data) <= 2048:
+                return None
+            if len(data) > MAX_TG_PHOTO_BYTES:
+                print(f"[IMG] Пропуск фото > 10 МБ ({len(data)} байт): {img_url}", flush=True)
+                return None
+            if "image/" not in content_type and content_type:
+                return None
 
-                if "png" in content_type:
-                    return data, "photo.png", "image/png"
-                if "webp" in content_type:
-                    return data, "photo.webp", "image/webp"
-                return data, "photo.jpg", "image/jpeg"
+            if "png" in content_type:
+                return data, "photo.png", "image/png"
+            if "webp" in content_type:
+                return data, "photo.webp", "image/webp"
+            return data, "photo.jpg", "image/jpeg"
 
-        except NETWORK_RETRY_EXCEPTIONS as e:
+        except Exception as e:
             if attempt < max_attempts:
                 wait_sec = _sleep_backoff(delays, attempt - 1)
                 print(f"[IMG] Сетевой сбой ({attempt}/{max_attempts}), жду {wait_sec} сек: {e}", flush=True)
@@ -301,9 +323,6 @@ def fetch_image_bytes(
             else:
                 print(f"[IMG] Не удалось скачать ({img_url}): {e}", flush=True)
                 return None
-        except Exception as e:
-            print(f"[IMG] Ошибка скачивания ({img_url}): {e}", flush=True)
-            return None
 
     return None
 
